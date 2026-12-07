@@ -1,0 +1,8 @@
+[boxRaw]
+type = box
+
+[box]
+type = chunker
+remote = boxRaw:
+chunk_size = 30G
+hash_type = sha1

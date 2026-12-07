@@ -1,6 +1,7 @@
 # Backup configuration
 backup.config
 backup.credentials.json
+rclone.config
 
 # Docker volumes and data
 volumes/
@@ -14,6 +15,9 @@ volumes/
 
 # Secrets
 secrets/
+
+# codegraph
+.codegraph/
 
 # OS files
 .DS_Store

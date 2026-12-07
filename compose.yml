@@ -105,6 +105,48 @@ services:
       volume_init:
         condition: service_completed_successfully
 
+  box-backup:
+    profiles: [box-backup]
+    image: rclone/rclone:latest
+    container_name: box-backup
+    # Match the managed-files owner and the local rclone config owner.
+    user: "1000:1000"
+    restart: unless-stopped
+    environment:
+      RCLONE_CONFIG_BOXRAW_TYPE: box
+      RCLONE_CONFIG_BOX_TYPE: chunker
+      RCLONE_CONFIG_BOX_REMOTE: "boxRaw:"
+      RCLONE_CONFIG_BOX_CHUNK_SIZE: 30G
+      RCLONE_CONFIG_BOX_HASH_TYPE: sha1
+      # The 03:00 schedule below is wall-clock time in this zone.
+      TZ: America/Chicago
+    volumes:
+      - managed-files:/source:ro
+      # Writable so rclone can persist refreshed Box OAuth tokens.
+      - ./rclone.config:/config/rclone/rclone.conf
+    entrypoint: ["/bin/sh", "-c"]
+    # Runs daily at 03:00 local time. The next run is recomputed from the
+    # calendar date each loop, so it does not drift and survives DST changes.
+    command:
+      - |
+        set -eo pipefail
+        while true; do
+          now=$$(date +%s)
+          next=$$(date -d "$$(date +%Y-%m-%d) 03:00" +%s)
+          if [ "$$next" -le "$$now" ]; then
+            next=$$(date -d "$$(date -d @$$((now + 86400)) +%Y-%m-%d) 03:00" +%s)
+          fi
+          echo "Next backup at $$(date -d @$$next)"
+          sleep $$((next - now))
+          echo "Starting backup at $$(date)..."
+          tar -czf - -C /source survival project-0 project-1 mchprs | rclone rcat box:docker-backups/backup-$$(date +%Y-%m-%d_%H-%M).tar.gz
+          rclone delete --min-age 30d box:docker-backups/
+          echo "Backup finished."
+        done
+    depends_on:
+      volume_init:
+        condition: service_completed_successfully
+
   # MariaDB database for luckperms player permissions
   luckperms-db:
     image: mariadb:11.4

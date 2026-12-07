@@ -54,4 +54,7 @@ Items 6 and 7 postdate that appendix; their measurements are in `AGENTS.md` only
 
 ## Full guidance
 
+Agent-skill configuration (issue tracker, triage labels, domain docs) lives in the
+`## Agent skills` section of [`AGENTS.md`](AGENTS.md).
+
 @AGENTS.md
