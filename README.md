@@ -64,9 +64,11 @@ so it is reached directly via a plain DNS record.
    Recovering means dropping that volume, which re-runs initialization against the
    current `.env`.
 
-2. **Optionally set up backups.** The `backup` service is **opt-in**: it declares
-   `profiles: [backup]`, so the command in step 4 does not start it. Create
-   `backup.config` from `backup.config.example`, then:
+2. **Optionally set up backups.** The `backup` service uses
+   `offen/docker-volume-backup` and is **opt-in**: it declares `profiles: [backup]`, so
+   the command in step 4 does not start it. Create `backup.config` from
+   `backup.config.example` and configure its supported storage backend before starting
+   the profile:
 
    ```bash
    docker compose --profile backup up -d
@@ -79,6 +81,44 @@ so it is reached directly via a plain DNS record.
    for the archive to go, and the `docker-volume-backup.stop-during-backup=true` labels
    on all seven game servers and `velocity` mean a run stops the network to produce
    nothing. Do not enable the profile until a backend is configured.
+
+   For **Box** storage, use the separate `box-backup` rclone service. Create its local
+   config from the example:
+
+   ```bash
+   cp rclone.config.example rclone.config
+   chmod 600 rclone.config
+   ```
+
+   If this machine has a browser, authorize the `boxRaw` remote interactively:
+
+   ```bash
+   rclone config --config ./rclone.config
+   ```
+
+   On a headless machine, start `rclone config --config ./rclone.config`, edit the
+   `boxRaw` remote, and answer **No** when asked whether rclone should open a browser.
+   Rclone will prompt for a `config_token` and show an `rclone authorize "box"` command.
+   Run that command on a browser-enabled machine (using the same rclone version if
+   possible), complete Box sign-in, and paste the resulting token into the headless
+   prompt. Treat the token as a secret while transferring it.
+
+   The project-root `rclone.config` defines the Box and chunker remotes but does not
+   contain OAuth credentials initially. The config file is gitignored and must remain
+   owned by UID 1000 and readable/writable only by that user: rclone updates its OAuth
+   token as it refreshes it, and the container runs as UID/GID 1000 to access the shared
+   data volume. Compose also seeds these remote settings through environment variables.
+   Once authorization succeeds, start the Box uploader:
+
+   ```bash
+   docker compose --profile box-backup up -d box-backup
+   ```
+
+   It uploads a tar.gz containing `survival`, `project-0`, `project-1`, and `mchprs` to
+   `box:docker-backups/` every day at 03:00 America/Chicago time (set by `TZ` on the
+   service), then deletes files there that are older than 30 days. It does not run on
+   startup. This is a separate profile from `backup`; do not start the `backup` profile
+   unless its own storage backend is configured too.
 
 3. **Set up the Cloudflare tunnel** (one time, in the Zero Trust dashboard):
    - Create a tunnel and copy its token into `CLOUDFLARE_TUNNEL_TOKEN` in `.env`.

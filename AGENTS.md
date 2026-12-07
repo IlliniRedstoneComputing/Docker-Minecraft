@@ -310,3 +310,17 @@ Sources consulted when verifying the behaviors above.
 - [`README.md`](README.md) — setup, architecture, and operations
 - [`docs/api.md`](docs/api.md) — the HTTP surface exposed to remote administration tools
 - [`docs/superpowers/specs/`](docs/superpowers/specs/) — design specifications
+
+## Agent skills
+
+### Issue tracker
+
+GitHub Issues on IlliniRedstoneComputing/Docker-Minecraft via the `gh` CLI. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Default vocabulary: needs-triage, needs-info, ready-for-agent, ready-for-human, wontfix. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context: one root `CONTEXT.md` plus `docs/adr/`. See `docs/agents/domain.md`.
