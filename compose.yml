@@ -220,6 +220,51 @@ services:
       volume_init:
         condition: service_completed_successfully
 
+  # Read-only Docker API for ops: GET on /containers/** and nothing else.
+  # POST is off (the image's default), so this cannot start, stop, exec into or
+  # create anything -- which is the point of putting it between ops and the
+  # socket. ops is the only other member of ops-network, and that network is
+  # internal, so nothing else can reach it. AGENTS.md item 8.
+  docker-proxy:
+    image: tecnativa/docker-socket-proxy:v0.4.2
+    container_name: docker-proxy
+    restart: unless-stopped
+    environment:
+      - CONTAINERS=1
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - ops-network
+
+  # /ops: service list, log streams and console commands for the remote admin
+  # panel. Contract in docs/api.md. Logs and running state come from
+  # docker-proxy; consoles go to each game server's mc-server-runner websocket
+  # on minecraft-network, never through Docker.
+  ops:
+    build:
+      context: ./src/ops
+    container_name: ops
+    restart: unless-stopped
+    environment:
+      - OPS_TOKEN=${OPS_TOKEN:?OPS_TOKEN must be set in .env}
+      - CONSOLE_WEBSOCKET_PASSWORD=${CONSOLE_WEBSOCKET_PASSWORD:?CONSOLE_WEBSOCKET_PASSWORD must be set in .env}
+      - DOCKER_URL=http://docker-proxy:2375
+      - COMPOSE_PROJECT=irc-minecraft
+    volumes:
+      - ./src/ops/allowlist.json:/allowlist.json:ro
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    networks:
+      - frontend-network
+      - minecraft-network
+      - ops-network
+    depends_on:
+      - docker-proxy
+
   # Internal path router between the tunnel and the admin services.
   caddy:
     image: caddy:2.11.4-alpine
@@ -265,6 +310,11 @@ services:
     environment:
       - JAVA_OPTS=${JAVA_OPTS:--Xmx2G -Xms1G}
       - VELOCITY_SECRET=${VELOCITY_SECRET:-velocitysecret}
+      # Console for ops, over mc-server-runner's websocket on :80 -- never
+      # published. The origin is the fixed one ops sends; see src/ops/ops.py.
+      - WEBSOCKET_CONSOLE=true
+      - WEBSOCKET_PASSWORD=${CONSOLE_WEBSOCKET_PASSWORD:?CONSOLE_WEBSOCKET_PASSWORD must be set in .env}
+      - WEBSOCKET_ALLOWED_ORIGINS=http://ops
 
       # Luckperms database configuration
       - LUCKPERMS_STORAGE_METHOD=mariadb
@@ -306,6 +356,11 @@ services:
     environment:
       - JAVA_OPTS=${JAVA_OPTS:--Xmx2G -Xms1G}
       - VELOCITY_SECRET=${VELOCITY_SECRET:-velocitysecret}
+      # Console for ops, over mc-server-runner's websocket on :80 -- never
+      # published. The origin is the fixed one ops sends; see src/ops/ops.py.
+      - WEBSOCKET_CONSOLE=true
+      - WEBSOCKET_PASSWORD=${CONSOLE_WEBSOCKET_PASSWORD:?CONSOLE_WEBSOCKET_PASSWORD must be set in .env}
+      - WEBSOCKET_ALLOWED_ORIGINS=http://ops
 
       # Luckperms database configuration
       - LUCKPERMS_STORAGE_METHOD=mariadb
@@ -320,8 +375,6 @@ services:
       - docker-volume-backup.stop-during-backup=true
     networks:
       - minecraft-network
-    stdin_open: true
-    tty: true
     restart: unless-stopped
     depends_on:
       velocity:
@@ -344,6 +397,11 @@ services:
     environment:
       - JAVA_OPTS=${JAVA_OPTS:--Xmx2G -Xms1G}
       - VELOCITY_SECRET=${VELOCITY_SECRET:-velocitysecret}
+      # Console for ops, over mc-server-runner's websocket on :80 -- never
+      # published. The origin is the fixed one ops sends; see src/ops/ops.py.
+      - WEBSOCKET_CONSOLE=true
+      - WEBSOCKET_PASSWORD=${CONSOLE_WEBSOCKET_PASSWORD:?CONSOLE_WEBSOCKET_PASSWORD must be set in .env}
+      - WEBSOCKET_ALLOWED_ORIGINS=http://ops
 
       # Luckperms database configuration
       - LUCKPERMS_STORAGE_METHOD=mariadb
@@ -358,8 +416,6 @@ services:
       - docker-volume-backup.stop-during-backup=true
     networks:
       - minecraft-network
-    stdin_open: true
-    tty: true
     restart: unless-stopped
     depends_on:
       velocity:
@@ -382,6 +438,11 @@ services:
     environment:
       - JAVA_OPTS=${JAVA_OPTS:--Xmx2G -Xms1G}
       - VELOCITY_SECRET=${VELOCITY_SECRET:-velocitysecret}
+      # Console for ops, over mc-server-runner's websocket on :80 -- never
+      # published. The origin is the fixed one ops sends; see src/ops/ops.py.
+      - WEBSOCKET_CONSOLE=true
+      - WEBSOCKET_PASSWORD=${CONSOLE_WEBSOCKET_PASSWORD:?CONSOLE_WEBSOCKET_PASSWORD must be set in .env}
+      - WEBSOCKET_ALLOWED_ORIGINS=http://ops
 
       # Luckperms database configuration
       - LUCKPERMS_STORAGE_METHOD=mariadb
@@ -396,8 +457,6 @@ services:
       - docker-volume-backup.stop-during-backup=true
     networks:
       - minecraft-network
-    stdin_open: true
-    tty: true
     restart: unless-stopped
     depends_on:
       velocity:
@@ -434,8 +493,6 @@ services:
       - docker-volume-backup.stop-during-backup=true
     networks:
       - minecraft-network
-    stdin_open: true
-    tty: true
     restart: unless-stopped
     depends_on:
       velocity:
@@ -460,6 +517,11 @@ services:
     environment:
       - JAVA_OPTS=${JAVA_OPTS:--Xmx2G -Xms1G}
       - VELOCITY_SECRET=${VELOCITY_SECRET:-velocitysecret}
+      # Console for ops, over mc-server-runner's websocket on :80 -- never
+      # published. The origin is the fixed one ops sends; see src/ops/ops.py.
+      - WEBSOCKET_CONSOLE=true
+      - WEBSOCKET_PASSWORD=${CONSOLE_WEBSOCKET_PASSWORD:?CONSOLE_WEBSOCKET_PASSWORD must be set in .env}
+      - WEBSOCKET_ALLOWED_ORIGINS=http://ops
 
       # Luckperms database configuration
       - LUCKPERMS_STORAGE_METHOD=mariadb
@@ -474,8 +536,6 @@ services:
       - docker-volume-backup.stop-during-backup=true
     networks:
       - minecraft-network
-    stdin_open: true
-    tty: true
     restart: unless-stopped
     depends_on:
       velocity:
@@ -498,6 +558,11 @@ services:
     environment:
       - JAVA_OPTS=${JAVA_OPTS:--Xmx2G -Xms1G}
       - VELOCITY_SECRET=${VELOCITY_SECRET:-velocitysecret}
+      # Console for ops, over mc-server-runner's websocket on :80 -- never
+      # published. The origin is the fixed one ops sends; see src/ops/ops.py.
+      - WEBSOCKET_CONSOLE=true
+      - WEBSOCKET_PASSWORD=${CONSOLE_WEBSOCKET_PASSWORD:?CONSOLE_WEBSOCKET_PASSWORD must be set in .env}
+      - WEBSOCKET_ALLOWED_ORIGINS=http://ops
 
       # Luckperms database configuration
       - LUCKPERMS_STORAGE_METHOD=mariadb
@@ -512,8 +577,6 @@ services:
       - docker-volume-backup.stop-during-backup=true
     networks:
       - minecraft-network
-    stdin_open: true
-    tty: true
     restart: unless-stopped
     depends_on:
       velocity:
@@ -538,3 +601,8 @@ networks:
   frontend-network:
     driver: bridge
     name: irc-frontend-network
+  # ops <-> docker-proxy only. Internal: no route out, and nothing else joins.
+  ops-network:
+    driver: bridge
+    internal: true
+    name: irc-ops-network

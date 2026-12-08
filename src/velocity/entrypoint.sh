@@ -127,4 +127,10 @@ echo "Copying complete. Starting Velocity..."
 #
 # "$@" forwards anything appended at `docker run`, and expands to nothing when
 # there is nothing to forward.
-exec /usr/bin/run-bungeecord.sh "$@"
+#
+# Wrapped in mc-server-runner for its websocket console (configured by the
+# WEBSOCKET_* variables in compose.yml), which is how ops reaches this console.
+# The runner also turns `docker stop`'s SIGTERM into a `stop` command on stdin,
+# which Velocity accepts as an alias of `shutdown`, so it shuts down gracefully
+# rather than being killed when the grace period runs out.
+exec mc-server-runner /usr/bin/run-bungeecord.sh "$@"

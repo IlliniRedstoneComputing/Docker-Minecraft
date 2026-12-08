@@ -40,3 +40,4 @@ temp/
 # Added by code-review-graph
 .code-review-graph/
 .worktrees/
+__pycache__/
