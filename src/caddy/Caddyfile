@@ -61,6 +61,21 @@
 		reverse_proxy luckperms-standalone:8080
 	}
 
+	# /ops: the console and log service. Prefix KEPT, like /files -- the ops
+	# contract's paths include it. Segment-bounded with the same two-pattern
+	# matcher as the routes above, so /opsx falls through to the redirect.
+	#
+	# flush_interval -1 flushes every write at once, so each Server-Sent
+	# Event reaches the client as it happens instead of sitting in a buffer.
+	# Caddy sets no read timeout on a proxied response by default, so a
+	# long-lived log stream stays open. Auth is ops' own Bearer token.
+	@opsPath path /ops /ops/*
+	handle @opsPath {
+		reverse_proxy ops:8080 {
+			flush_interval -1
+		}
+	}
+
 	handle {
 		redir https://illiniredstone.org
 	}

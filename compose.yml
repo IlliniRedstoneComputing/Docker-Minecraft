@@ -281,6 +281,8 @@ services:
         condition: service_started
       luckperms-standalone:
         condition: service_healthy
+      ops:
+        condition: service_healthy
 
   # Cloudflare tunnel. Token auth means the tunnel is REMOTELY managed: a local
   # config.yml with ingress rules would be silently ignored. That is fine here

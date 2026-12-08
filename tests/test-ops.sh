@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # The /ops console and log service. Requires the stack to be running.
 #
-# Talks to it from a throwaway container on the frontend network, the way
-# tests/test-webdav.sh talks to WebDAV, so the real path is exercised.
+# Talks to it through Caddy from a throwaway container on the frontend network,
+# the way tests/test-webdav.sh talks to WebDAV, so the real Caddy -> ops path is
+# exercised -- including that Caddy does not buffer the log stream, which the
+# live-delivery assertions below would catch.
 cd "$(dirname "$0")/.." || exit 1
 # shellcheck source=lib.sh
 . tests/lib.sh
@@ -10,7 +12,7 @@ cd "$(dirname "$0")/.." || exit 1
 # tr -d '\r': .env is CRLF -- see the Platform section of AGENTS.md.
 TOKEN=$(grep -E '^OPS_TOKEN=' .env | cut -d= -f2- | tr -d '\r')
 [ -n "$TOKEN" ] || bail "OPS_TOKEN is not set in .env"
-BASE="http://ops:8080"
+BASE="http://caddy:80"
 
 # Keep the token off the docker run argv, where `docker inspect` and host `ps`
 # would show it. curl reads the header from a config file on stdin instead.
@@ -33,6 +35,10 @@ assert_eq "$CODE" "401" "no token is rejected"
 
 CODE=$(anon -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer wrong' "$BASE/ops/services")
 assert_eq "$CODE" "401" "a wrong token is rejected"
+
+# Segment-bounded like /files and /luckperms: /opsx must not reach ops.
+CODE=$(ops -o /dev/null -w '%{http_code}' "$BASE/opsx/services")
+assert_in "$CODE" "301 302 307 308" "/opsx does not leak into the ops route"
 
 echo "ops: service list"
 
