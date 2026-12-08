@@ -32,6 +32,10 @@ Cloudflare tunnel for administrative access.
             [ cloudflared ] --> [ caddy ] --+--> /files*     --> [ webdav ]
                                             |
                                             +--> /luckperms* --> [ luckperms-standalone ]
+                                            |
+                                            +--> /ops*       --> [ ops ] --> [ docker-proxy ]  (read-only Docker API)
+                                                                   |
+                                                                   +--> game server consoles (websocket)
 ```
 
 All server data lives in subdirectories of a single `managed-files` volume, created and
@@ -41,8 +45,9 @@ permissioned by the `volume_init` one-shot service. WebDAV exposes that whole vo
 
 | Network | Services |
 | --- | --- |
-| `frontend-network` | `cloudflared`, `caddy`, `webdav`, `luckperms-standalone`, `luckperms-init` |
-| `minecraft-network` | `velocity`, the six servers, `luckperms-db`, `luckperms-standalone`, `backup` |
+| `frontend-network` | `cloudflared`, `caddy`, `webdav`, `luckperms-standalone`, `luckperms-init`, `ops` |
+| `minecraft-network` | `velocity`, the six servers, `luckperms-db`, `luckperms-standalone`, `backup`, `ops` |
+| `ops-network` | `ops`, `docker-proxy` -- internal, no route out |
 
 `25565` on `velocity` is the only published port. Minecraft cannot traverse a standard
 Cloudflare tunnel — TCP requires `cloudflared access` on every client or paid Spectrum —
@@ -63,6 +68,10 @@ so it is reached directly via a plain DNS record.
    including `root`, so it does not present as one service being misconfigured.
    Recovering means dropping that volume, which re-runs initialization against the
    current `.env`.
+
+   `OPS_TOKEN` is what the admin panel sends to `/ops`. `CONSOLE_WEBSOCKET_PASSWORD`
+   never leaves the Docker network. Generate both with `openssl rand -hex 32`; compose
+   refuses to start without them.
 
 2. **Optionally set up backups.** The `backup` service is **opt-in**: it declares
    `profiles: [backup]`, so the command in step 4 does not start it. Create
@@ -211,8 +220,8 @@ overhead. On a smaller host, lower `JAVA_OPTS` in `.env` or start the servers in
 
 ## Tests
 
-Three of the four suites under `tests/` exercise a running stack, so bring it up first —
-see the resource note above. The fourth, `test-compose-config.sh`, is static and needs
+Four of the five suites under `tests/` exercise a running stack, so bring it up first —
+see the resource note above. The fifth, `test-compose-config.sh`, is static and needs
 nothing running. Then:
 
 ```bash
@@ -224,6 +233,7 @@ bash tests/run-all.sh
 | `test-compose-config.sh` | Static validation of the rendered config: one published port, shared-volume ownership, the WebDAV and cloudflared service shapes, the LuckPerms healthcheck needle, consistent credential defaults |
 | `test-webdav.sh` | WebDAV through Caddy: prefix handling, `Destination` rewriting, writes into a collection the client creates with `MKCOL`, and that neither route's prefix leaks onto a longer path |
 | `test-luckperms.sh` | Shared MariaDB storage on every Fabric server and the proxy, no H2 fallback, cross-server messaging |
+| `test-ops.sh` | `/ops` through Caddy: every status code, the service list against the allowlist, log stream shape, tail, live delivery and resume after an upstream cut, escape-code stripping, and console round trips on all six console servers. Stops and restarts `project-1` once for the `409` case |
 | `test-seeder.sh` | That hyphenated permission contexts are accepted, and that the permission model applies correctly and re-running it changes nothing |
 
 `run-all.sh` fails the run if any suite fails **or** exits 0 without reaching its summary

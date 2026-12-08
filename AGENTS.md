@@ -13,7 +13,7 @@ Each item below looks like a bug, has been investigated against upstream sources
 measured against the running stack, or confirmed with the maintainer, and is correct.
 Changing them will break something. Verification evidence for **items 1-5** is in
 [`docs/superpowers/specs/2026-09-22-compose-orchestration-completion-design.md`](docs/superpowers/specs/2026-09-22-compose-orchestration-completion-design.md),
-Appendix B. **Items 6 and 7 postdate that appendix** and carry their measurements inline
+Appendix B. **Items 6 to 8 postdate that appendix** and carry their measurements inline
 here.
 
 ### 1. The `luckperms-standalone` healthcheck must be overridden, and port 3001 is correct
@@ -204,6 +204,47 @@ implied rather than stored. The consequence for this repository holds either way
 try to force a `group.default` node into storage to "repair" it. Grant a membership MCHPRS
 can see with `lp user <name> parent add <group>`, which writes the `group.<name>` node it
 looks for.
+
+### 8. Consoles go through mc-server-runner's websocket, and `ops` sees Docker only through a read-only proxy
+
+`ops` (the `/ops` surface, see [`docs/api.md`](docs/api.md#ops-surface)) sends console
+commands over each game server's **mc-server-runner websocket**, never over stdin.
+`velocity` gets mc-server-runner from `src/velocity/Dockerfile`, because `itzg/mc-proxy`
+does not ship it. Several things here look like leftovers or over-engineering, and none
+of them are:
+
+- **No `stdin_open`/`tty` on any game server, deliberately.** Nothing uses stdin any more.
+  A TTY merges stderr into stdout in `docker logs`, which would make every line report
+  `"stream": "stdout"`. Do not add them back "for `docker attach`". To type into a console
+  by hand, use the panel, or connect to `ws://<service>:80/console` from inside
+  `minecraft-network`.
+- **`docker-proxy` stays between `ops` and the socket.** `ops` needs only `GET` on
+  containers, and the proxy refuses everything else. A direct socket mount, even `:ro`,
+  would give an internet-reachable service root on the host, because `:ro` does not
+  restrict the API. The proxy does **not** hide container configuration: `ops` can still
+  read every container's environment, secrets included.
+- **`WEBSOCKET_ALLOWED_ORIGINS=http://ops` is load-bearing.** mc-server-runner rejects a
+  request whose `Origin` is not on its list, and a *missing* `Origin` counts as not on it
+  (`slices.Contains(allowedOrigins, "")`, read in `websocket_shell_service.go` at
+  1.18.0). `ops` sends that fixed origin, so the check stays on. Do not "fix" a 403 by
+  setting `WEBSOCKET_DISABLE_ORIGIN_CHECK`.
+- **`WEBSOCKET_PASSWORD` must always be set.** If both it and `RCON_PASSWORD` are unset,
+  mc-server-runner falls back to the literal password `minecraft`. Compose's `:?` guard
+  is what prevents that.
+- **`mchprs` is `console: false` in the allowlist, and wrapping it in mc-server-runner
+  would not change that.** MCHPRS never reads stdin, at the pinned commit or on upstream
+  master (2026-12-08). Its only control input is a ctrl-c handler. There is no console to
+  reach.
+
+Measured on the running stack (2026-12-08): console round trips on all six console
+servers through Caddy. `docker compose stop velocity` under the runner logs LuckPerms'
+clean shutdown and `mc-server-runner Done`, so the runner's `stop` on SIGTERM is accepted
+as Velocity's shutdown command. MCHPRS and the itzg init scripts emit colour codes even
+without a TTY, so `ops` strips them. From inside `ops`, `GET /containers/json` through the
+proxy answered `200`, while `POST /containers/ops/stop`, `POST /containers/create` and
+`GET /images/json` answered `403`. `tests/test-ops.sh` covers the round trips and the
+escape-code stripping. The shutdown, the proxy's refusals and the origin rule were
+checked by hand.
 
 ## Platform: CRLF files and the Git Bash toolchain
 

@@ -5,13 +5,13 @@ Guidance for Claude Code working in this repository.
 `compose.yml` is the live definition. **`compose-old.yml` is historical — do not edit it
 and do not treat it as current intent.**
 
-## Stop — seven things that look broken and are not
+## Stop — eight things that look broken and are not
 
 Each has been verified against upstream source, measured against the running stack, or
 confirmed with the maintainer. Do not "fix" them. Full evidence in
 [`AGENTS.md`](AGENTS.md), and for **items 1-5** also in Appendix B of
 [`docs/superpowers/specs/2026-09-22-compose-orchestration-completion-design.md`](docs/superpowers/specs/2026-09-22-compose-orchestration-completion-design.md).
-Items 6 and 7 postdate that appendix; their measurements are in `AGENTS.md` only.
+Items 6 to 8 postdate that appendix; their measurements are in `AGENTS.md` only.
 
 1. **`luckperms-standalone`'s healthcheck must stay overridden, and 3001 is the right
    port.** 3001 is the standalone heartbeat server, separate from the REST API's 8080.
@@ -51,6 +51,12 @@ Items 6 and 7 postdate that appendix; their measurements are in `AGENTS.md` only
    group — while `GET /user/{id}` still reports `group.default` for them, so the API view
    is not evidence the node is stored. Item 7 of [`AGENTS.md`](AGENTS.md) has the
    measurement.
+8. **The game servers have no `stdin_open`/`tty`, and `ops` reaches Docker only through
+   `docker-proxy`, on purpose.** Consoles go through mc-server-runner's websocket. A TTY
+   would merge stderr into stdout in the logs, and a direct socket mount would give an
+   internet-reachable service root on the host. `WEBSOCKET_ALLOWED_ORIGINS=http://ops`
+   is required: mc-server-runner rejects a missing `Origin`. `mchprs` has no console
+   because MCHPRS reads no stdin. Item 8 of [`AGENTS.md`](AGENTS.md).
 
 ## Full guidance
 

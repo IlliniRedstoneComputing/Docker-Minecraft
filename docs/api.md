@@ -4,31 +4,33 @@ What this deployment exposes to the outside world, and how a remote administrati
 service should talk to it.
 
 > **Status:** implemented and verified against a running stack. The cloudflared hop is
-> configured but not exercised end-to-end. Automated coverage is the four suites listed
+> configured but not exercised end-to-end. Automated coverage is the five suites listed
 > under [Tests](../README.md#tests) in the README, which is a narrower set than this
 > document describes; claims outside it, including the endpoint tables and the config
 > caveat below, were measured by hand on the dates given.
 
 ## Overview
 
-Two HTTP surfaces sit behind a single hostname, plus one raw TCP port that is not part
+Three HTTP surfaces sit behind a single hostname, plus one raw TCP port that is not part
 of the API.
 
 | Surface | Path | Purpose | Auth |
 | --- | --- | --- | --- |
 | WebDAV | `https://mc-admin.illiniredstone.org/files` | Read/write server data files | HTTP Basic |
 | LuckPerms REST | `https://mc-admin.illiniredstone.org/luckperms` | Players, groups, permissions | Bearer token |
+| Ops | `https://mc-admin.illiniredstone.org/ops` | Service list, live logs, console commands | Bearer token (`OPS_TOKEN`) |
 | Minecraft | `mc.illiniredstone.org:25565` | Game traffic | Minecraft protocol |
 
 Anything else — MariaDB, the Velocity admin surface, the internal Caddy and WebDAV ports
 — is **not reachable from outside**. There is no published port for them and no tunnel
-route. A remote administration service must work entirely through the two HTTP surfaces
-above.
+route. A remote administration service must work entirely through the three HTTP
+surfaces above. All three also require the Cloudflare Access service token -- see
+[Cloudflare Access](#cloudflare-access).
 
 ### Transport
 
-Both surfaces are reached through a Cloudflare tunnel terminating at an internal Caddy
-instance. Consequences worth designing around:
+All three surfaces are reached through a Cloudflare tunnel terminating at an internal
+Caddy instance. Consequences worth designing around:
 
 - **TLS is terminated by Cloudflare.** Clients always use `https://`.
 - **Cloudflare's request timeouts and body-size limits apply.** Large world uploads over
@@ -93,18 +95,22 @@ codes here once it is set up.
 | WebDAV username | `WEBDAV_USERNAME` | HTTP Basic user |
 | WebDAV password | `WEBDAV_PASSWORD` | HTTP Basic password |
 | LuckPerms API key | `LUCKPERMS_SECRET` | `Authorization: Bearer <key>` |
+| Ops token | `OPS_TOKEN` | `Authorization: Bearer <token>` on `/ops` |
+| Access service token | *(the panel's own config)* | `CF-Access-Client-Id` / `CF-Access-Client-Secret` on every request; issued by Cloudflare, not in `.env` |
+| Console websocket password | `CONSOLE_WEBSOCKET_PASSWORD` | **Internal only.** `ops` uses it to reach each game server's console; it never leaves the Docker network and a remote service never needs it. Listed so it is rotated with the rest |
 
-Both are **shared service credentials**, not per-person accounts. There is deliberately
+These are **shared service credentials**, not per-person accounts. There is deliberately
 no user model at this layer — see [Authorization model](#authorization-model).
 
 ## Authorization model
 
 This deployment provides **authentication, not authorization**. The WebDAV service is a
-single account with full create/read/update/delete over the entire data volume, and the
-LuckPerms API key is all-or-nothing.
+single account with full create/read/update/delete over the entire data volume, the
+LuckPerms API key is all-or-nothing, and the `/ops` token can run any console command on
+any server that has a console.
 
 Per-user identity, role checks, audit logging, and scoping of who may touch which server
-are the **remote administration service's responsibility**. It holds these two
+are the **remote administration service's responsibility**. It holds these
 credentials, presents its own login to humans, and enforces its own policy before
 proxying an action through.
 
@@ -474,6 +480,107 @@ curl -H "Authorization: Bearer $LUCKPERMS_SECRET" \
   https://mc-admin.illiniredstone.org/luckperms/user/<uuid>/promote
 ```
 
+## Ops surface
+
+Base: `https://mc-admin.illiniredstone.org/ops`
+
+Logs and console commands for the compose services on an allowlist. Caddy keeps the
+`/ops` prefix, so the paths below are complete. Authenticate every request with
+`Authorization: Bearer $OPS_TOKEN`. The [admin panel](https://github.com/IlliniRedstoneComputing/Docker-Admin/issues/1)
+is built against exactly these shapes, so they are a contract, not an implementation
+detail.
+
+### The allowlist
+
+`src/ops/allowlist.json`, version-controlled, maps each compose service name to whether
+it has a console. A service that is not on it answers `404` everywhere, whether or not it
+exists. At the time of writing:
+
+| Console | Services |
+| --- | --- |
+| Yes | `velocity`, `lobby`, `survival`, `onboarding`, `project-0`, `project-1` |
+| No (logs only) | `mchprs`, `caddy`, `cloudflared`, `webdav`, `luckperms-standalone`, `luckperms-db`, `luckperms-init`, `volume_init`, `backup` |
+
+**`mchprs` has no console**, and none can be added from here. MCHPRS reads nothing from
+stdin and has no RCON: its only control input is a ctrl-c handler. That was checked at the
+pinned commit and on upstream master (2026-12-08). Its logs work like every other
+service's.
+
+### Endpoints
+
+**`GET /ops/services`** → `200`, a JSON array in allowlist order:
+
+```json
+[{"name":"survival","console":true,"running":true}, ...]
+```
+
+`name` is the compose service name. `running` is false for a stopped container and for a
+service with no container at all (e.g. `backup` while its profile is off).
+
+**`GET /ops/logs/{service}?tail=N`** → `200`, `Content-Type: text/event-stream`. First
+the last `N` lines, then new lines as they are logged, until the client disconnects. Each
+line is one event with a single unnamed `data:` field:
+
+```
+data: {"timestamp":"2026-01-01T12:00:00.000Z","stream":"stdout","text":"Done (3.2s)!"}
+```
+
+- `timestamp` is Docker's own, in UTC, truncated to milliseconds.
+- `stream` is `stdout` or `stderr`.
+- `text` has no trailing newline, and terminal colour codes are stripped (MCHPRS and the
+  itzg init scripts emit them even without a TTY).
+- A comment line (`: keepalive`) is sent after 15 s of silence. It keeps idle streams from
+  being cut by Cloudflare. SSE clients ignore it.
+- For a **stopped** container the stream is its stored lines, then it ends.
+- If the upstream stream drops while the container is still running, `ops` resumes from
+  the last line sent, with nothing repeated. The internal Docker proxy does this to a
+  follow after 10 idle minutes.
+
+**`POST /ops/console/{service}`** with body `{"command": "say hi"}` → `200`, a JSON array
+of log line objects in the same shape (`[]` if nothing was logged). `ops` sends the
+command to the server's console, then collects what the server writes until **750 ms pass
+with no new line, capped at 5 s**.
+
+- **Unrelated lines can appear.** Anything the server logs during that window is returned,
+  whether or not the command caused it. There is no way to tell a reply from a concurrent
+  chat message or tick warning.
+- Console timestamps are stamped by `ops` when each line arrives, not by Docker, so they
+  can differ from the same line's timestamp in the log stream by a few milliseconds.
+- `command` must be a single non-empty line. A newline would let one request run two
+  commands, so it is refused.
+
+### Status codes
+
+| Code | Meaning |
+| --- | --- |
+| `200` | Success (for a stopped container's log stream: its stored lines, then the stream ends) |
+| `400` | Empty, multi-line, non-string or malformed command; or a non-numeric `tail` |
+| `401` | Missing or wrong `OPS_TOKEN` |
+| `404` | Service not on the allowlist, or a console request for a logs-only service |
+| `409` | Console command to a service that is not running; **or** logs for an allowlisted service with no container at all |
+| `502` | The server is running but its console would not take the command (typically still booting) |
+| `3xx` | Not from `ops`: Cloudflare Access (no valid service token) or Caddy's catch-all |
+
+The `409` for logs of a missing container is deliberate: a `404` would read as "the
+allowlists disagree", which is what the panel reports for a `404`.
+
+### How it works, and what the token reaches
+
+`ops` reads logs and running state from Docker through
+[`tecnativa/docker-socket-proxy`](https://github.com/Tecnativa/docker-socket-proxy) with
+container reads allowed and every non-`GET` method refused. That proxy, not `ops`, holds
+the Docker socket. So even a fully compromised `ops` cannot start, stop, exec into or
+create a container, but it **can read every container's configuration**, environment
+variables included, and those hold this deployment's secrets.
+
+Consoles go over each game server's [mc-server-runner](https://github.com/itzg/mc-server-runner)
+websocket on the internal `minecraft-network`, authenticated with
+`CONSOLE_WEBSOCKET_PASSWORD`. Holding the `/ops` token is therefore equivalent to **full
+operator access on every server with a console**. Minecraft's `op` and `stop`, and
+anything else a console can do, are one request away, and nothing here filters commands.
+That belongs in the threat model of whatever holds the token, the same way the
+[WebDAV credential's reach](#what-is-safe-to-write) does.
+
 ## Behavior a remote service must account for
 
 ### Permission changes do not propagate instantly everywhere
@@ -531,6 +638,7 @@ the remote service's own audit trail.
 | --- | --- | --- |
 | LuckPerms | `GET /luckperms/health` | `200` with `"healthy":true` in the body |
 | WebDAV | `PROPFIND /files/ Depth: 0` | `207` |
+| Ops | `GET /ops/services` | `200` with a JSON array; each entry's `running` is the service's own liveness |
 
 **The field is `healthy`, not `up`.** Measured through Caddy on a running stack:
 
