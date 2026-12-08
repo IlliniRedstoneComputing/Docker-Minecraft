@@ -1,7 +1,14 @@
 #!/bin/bash
-set -e
+set -euo pipefail
 
-CONFIG_DIR="/usr/src/init_data/config"
+# INIT_DIR is the single source of truth for the image's seed tree, and CONFIG_DIR
+# derives from it rather than repeating it. Before, CONFIG_DIR was spelled out
+# separately from the seeding paths below, so changing it rendered a template at the
+# new path while still seeding from the OLD one -- shipping an unrendered
+# ${VELOCITY_SECRET} into /data/config on a server running ONLINE_MODE=FALSE, which
+# surfaces only as backends refusing proxy connections. Closes deferral 1.
+INIT_DIR="/usr/src/init_data"
+CONFIG_DIR="$INIT_DIR/config"
 
 # ---------------------------------------------------------------------------
 # render_env_placeholders <file>
@@ -29,7 +36,25 @@ CONFIG_DIR="/usr/src/init_data/config"
 render_env_placeholders() {
   local file="$1" content result pattern full varname default value
 
-  content=$(cat "$file")
+  # Preserve the file's trailing newline. A bare $(cat "$file") strips it and
+  # `printf '%s'` does not put it back. Measured inside this image on a 14-byte
+  # CRLF fixture: 14 bytes in, 13 out, LF 2->1, CR unchanged -- so the file
+  # comes back ending in a dangling bare CR with mixed endings. The sentinel
+  # byte restores it exactly.
+  #
+  # This is defensive here: the only file this script renders,
+  # FabricProxy-Lite.toml, ends without a trailing newline (CR=4 LF=4 across
+  # five lines), so nothing is lost today. It is kept because the file carries
+  # the forwarding secret, and a stray byte in a secret file breaks auth
+  # invisibly. velocity's copy of this function renders velocity.toml, which is
+  # CRLF-terminated and genuinely hit this.
+  #
+  # `&&`, not `;`. With `;` the substitution takes printf's exit status, which
+  # is always 0, so a missing or unreadable file would NOT trip `set -e`: the
+  # function would fall through with content="", truncate the file to zero
+  # bytes, and let the server start on it. For FabricProxy-Lite.toml that means
+  # an empty forwarding secret on a server running ONLINE_MODE=FALSE.
+  content=$(cat "$file" && printf x); content="${content%x}"
   result=""
   # Matches ${NAME} or ${NAME:-default}. The default text may be empty
   # (${NAME:-}) but cannot itself contain a literal '}'.
@@ -60,20 +85,75 @@ render_env_placeholders() {
 
 echo "Injecting secrets..."
 
+# FabricProxy-Lite has no environment-variable support, so it is templated.
+# luckperms.conf is NOT templated: its connection settings come from
+# LUCKPERMS_* variables, which LuckPerms resolves ahead of the file.
+#
+# ROTATION CAVEAT. This renders the IMAGE's copy. FabricProxy-Lite.toml is both
+# secret-bearing and admin-editable, and the seeding below resolves that
+# conflict in favour of admin-editable -- so on a volume that has already
+# booted, a rotated VELOCITY_SECRET never reaches /data/config. velocity's own
+# forwarding.secret IS re-copied unconditionally, so after a rotation the proxy
+# moves to the new secret while every Fabric backend keeps the old one, and the
+# only symptom is backends refusing connections.
+#
+# To rotate: change VELOCITY_SECRET, delete /data/config/FabricProxy-Lite.toml
+# on every backend, then RECREATE the containers. `docker compose restart` is
+# NOT enough. This renders the image's own copy in place, in the container's
+# writable layer, so after a first boot that copy holds an already-rendered
+# secret with no ${VELOCITY_SECRET} token left in it. A bare restart therefore
+# re-seeds the OLD secret from it, silently.
 render_env_placeholders "$CONFIG_DIR/FabricProxy-Lite.toml"
-render_env_placeholders "$CONFIG_DIR/luckperms/luckperms.conf"
 
 echo "Secrets injected successfully."
 
-echo "Checking for missing server files..."
+echo "Seeding /data..."
 
-# Use 'cp -n' to copy ONLY if the file doesn't exist in the volume
-# Or use 'cp -u' to copy only if the source is newer than the destination
-cp -a /usr/src/init_data/mods /data/
-cp -a /usr/src/init_data/config /data/
-cp -a /usr/src/init_data/server.properties /data/server.properties
+# Image-controlled: the image owns the mod set, so a mod dropped into
+# /data/mods by hand is removed rather than merely shadowed.
+#
+# Clearing the jars first is what makes an UPGRADE work. Mod filenames carry
+# the version, so a bump is a rename, and copying without deleting leaves BOTH
+# jars in /data/mods -- which Fabric refuses to start on, as duplicate mod ids.
+# Verified on a fixture: renaming fabric-api-0.136.1+1.21.8.jar to
+# fabric-api-0.137.0+1.21.8.jar in the image and re-running the copy alone
+# yields both. The glob is top-level only, so any per-mod state directory
+# under /data/mods survives.
+mkdir -p /data/mods
+rm -f /data/mods/*.jar
+cp -a "$INIT_DIR/mods/." /data/mods/
+
+# Admin-editable over WebDAV: seeded only when absent so edits survive restarts.
+#
+# --update=none rather than -n: coreutils 9.x warns that "behavior of -n is
+# non-portable and may change in future", and this flag is the entire
+# load-bearing mechanism of the seed-if-absent policy -- not somewhere to rely
+# on a spelling upstream has reserved the right to redefine. Verified
+# equivalent in this image (coreutils 9.4): an edited file is preserved, a
+# missing one is copied, and no warning is emitted.
+#
+# The policy has no removal story, and that is inherent rather than a bug:
+# seed-if-absent only ever adds, so a config file the image stops shipping stays
+# in /data/config forever. Retiring one means deleting it on each volume.
+mkdir -p /data/config
+cp -a --update=none "$INIT_DIR/config/." /data/config/
+[ -f /data/server.properties ] || cp -a "$INIT_DIR/server.properties" /data/server.properties
+
+# world/ is deliberately never touched here. This server's world is
+# player-owned state. Contrast with lobby, whose world is a code artifact
+# re-synced from the image on every start -- and see AGENTS.md item 4 for why
+# onboarding follows that same policy without yet being in that state.
 
 echo "Initialization complete. Starting server..."
 
-# This executes the CMD from your Dockerfile
-exec "/image/scripts/start"
+# Hand off to the base image's own entrypoint. itzg/minecraft-server declares
+# ENTRYPOINT ["/image/scripts/start"] and NO CMD (verified with docker image
+# inspect: Cmd=[]), and this server's Dockerfile replaces that ENTRYPOINT with
+# this script -- so nothing starts the server unless this line does.
+#
+# "$@" matters: /image/scripts/start ends in `exec ... start-configuration "$@"`,
+# so it forwards arguments onward. Dropping them here severs a path the base
+# image supports, and a CMD added to the Dockerfile, or arguments appended to
+# `docker run`, would be discarded in silence. Safe when empty -- bash does not
+# treat an unset "$@" as an unbound variable under `set -u`.
+exec /image/scripts/start "$@"

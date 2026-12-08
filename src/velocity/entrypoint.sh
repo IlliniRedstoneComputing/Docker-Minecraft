@@ -1,5 +1,5 @@
 #!/bin/bash
-set -e
+set -euo pipefail
 
 CONFIG_DIR="/usr/src/init_data"
 
@@ -29,7 +29,18 @@ CONFIG_DIR="/usr/src/init_data"
 render_env_placeholders() {
   local file="$1" content result pattern full varname default value
 
-  content=$(cat "$file")
+  # Preserve the file's trailing newline. A bare $(cat "$file") strips it and
+  # `printf '%s'` does not put it back. Measured inside this image on a 14-byte
+  # CRLF fixture: 14 bytes in, 13 out, LF 2->1, CR unchanged -- so the file
+  # comes back ending in a dangling bare CR with mixed endings. velocity.toml
+  # is CRLF and genuinely hits this. The sentinel byte restores it exactly.
+  #
+  # `&&`, not `;`. With `;` the substitution takes printf's exit status, which
+  # is always 0, so a missing or unreadable file would NOT trip `set -e`: the
+  # function would fall through with content="", truncate the file to zero
+  # bytes, and let the proxy start on it. For forwarding.secret that means an
+  # empty secret, which every backend would then reject.
+  content=$(cat "$file" && printf x); content="${content%x}"
   result=""
   # Matches ${NAME} or ${NAME:-default}. The default text may be empty
   # (${NAME:-}) but cannot itself contain a literal '}'.
@@ -60,20 +71,66 @@ render_env_placeholders() {
 
 echo "Injecting secrets..."
 
+# velocity.toml points at forwarding-secret-file and holds no secret itself.
+# Rendered anyway so a placeholder added later works on a FRESH volume -- note
+# it will not reach an existing one, because velocity.toml is seed-if-absent
+# below.
 render_env_placeholders "$CONFIG_DIR/velocity.toml"
 render_env_placeholders "$CONFIG_DIR/forwarding.secret"
-render_env_placeholders "$CONFIG_DIR/plugins/luckperms/config.yml"
 
 echo "Secrets injected successfully."
 
-# Use 'cp -n' to copy ONLY if the file doesn't exist in the volume
-# Or use 'cp -u' to copy only if the source is newer than the destination
-cp -a /usr/src/init_data/plugins /server/plugins
-cp -a /usr/src/init_data/velocity.toml /server/velocity.toml
-cp -a /usr/src/init_data/forwarding.secret /server/forwarding.secret
-cp -a /usr/src/init_data/server-icon.png /server/server-icon.png
+# Image-controlled: the image owns the plugin jars and the configs it ships
+# beside them -- plugins/bStats/config.txt, plugins/luckperms/config.yml and
+# plugins/viaversion/config.yml -- so edits to THOSE do not survive a restart.
+# Anything the image does not ship, such as plugins/viabackwards/config.yml,
+# is left alone. Any other top-level jar is removed, not merely shadowed.
+#
+# Clearing the jars first is what makes an UPGRADE work. Jar filenames carry
+# the version, so a bump is a rename, and copying without deleting would leave
+# both versions in the folder for Velocity to load as duplicate plugin ids.
+# The glob is top-level only, so runtime state like plugins/viabackwards/ and
+# plugins/luckperms/libs/ survives.
+mkdir -p /server/plugins
+rm -f /server/plugins/*.jar
+cp -a "$CONFIG_DIR/plugins/." /server/plugins/
+
+# Always rewritten so secret rotation propagates. This lands on container
+# recreate -- which a changed .env forces -- rather than on a bare
+# `docker restart`, where the rendered copy holds no token left to re-render.
+# install, not `cp -a`: cp -a restores the image's 0644, and volume_init's `o=`
+# cannot hold it -- that runs to completion before this service starts, so
+# whatever it set is overwritten by this copy. Only the writer of a file can
+# hold its mode. This is the proxy's forwarding secret, so it gets 0600.
+# Closes deferral 7.
+install -m 600 "$CONFIG_DIR/forwarding.secret" /server/forwarding.secret
+
+# Admin-editable over WebDAV: seeded only when absent, so operators can add
+# backend servers to velocity.toml without losing the change on restart.
+[ -f /server/velocity.toml ] || cp -a "$CONFIG_DIR/velocity.toml" /server/velocity.toml
+[ -f /server/server-icon.png ] || cp -a "$CONFIG_DIR/server-icon.png" /server/server-icon.png
 
 echo "Copying complete. Starting Velocity..."
 
-# This executes the CMD from your Dockerfile
-exec "/usr/bin/run-bungeecord.sh"
+# Hand off to the base image's CMD. itzg/mc-proxy declares
+# ENTRYPOINT ["/__cacert_entrypoint.sh"] and CMD ["/usr/bin/run-bungeecord.sh"],
+# and src/velocity/Dockerfile overrides ONLY the CMD, with this script. So the
+# cacert entrypoint has already run and exec'd us, and this line resumes the
+# chain where that override interrupted it.
+#
+# The base image's HEALTHCHECK is inherited because this Dockerfile declares
+# none of its own. That holds however CMD or ENTRYPOINT are overridden -- it is
+# NOT a consequence of overriding CMD rather than ENTRYPOINT. Verified:
+# irc-minecraft-lobby, irc-minecraft-onboarding and irc-minecraft-survival all
+# REPLACE the entrypoint and still report the base mc-health check. AGENTS.md
+# item 2 spells this out.
+#
+# "$@" forwards anything appended at `docker run`, and expands to nothing when
+# there is nothing to forward.
+#
+# Wrapped in mc-server-runner for its websocket console (configured by the
+# WEBSOCKET_* variables in compose.yml), which is how ops reaches this console.
+# The runner also turns `docker stop`'s SIGTERM into a `stop` command on stdin,
+# which Velocity accepts as an alias of `shutdown`, so it shuts down gracefully
+# rather than being killed when the grace period runs out.
+exec mc-server-runner /usr/bin/run-bungeecord.sh "$@"

@@ -1,0 +1,17 @@
+{
+  "velocity": { "console": true },
+  "lobby": { "console": true },
+  "survival": { "console": true },
+  "onboarding": { "console": true },
+  "mchprs": { "console": false },
+  "project-0": { "console": true },
+  "project-1": { "console": true },
+  "caddy": { "console": false },
+  "cloudflared": { "console": false },
+  "webdav": { "console": false },
+  "luckperms-standalone": { "console": false },
+  "luckperms-db": { "console": false },
+  "luckperms-init": { "console": false },
+  "volume_init": { "console": false },
+  "backup": { "console": false }
+}

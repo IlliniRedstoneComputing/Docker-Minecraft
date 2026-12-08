@@ -4,23 +4,76 @@ services:
   # ! Any service that depends on the "managed-files" volume should depend on this service to ensure the directory structure is created before they start
   volume_init:
     container_name: volume-init
-    image: alpine
+    image: alpine:3.24
     volumes:
       - managed-files:/mnt/data
-    # This command creates the subdirectories and sets permissions
+    # Creates the per-server subdirectories, hands the whole tree to uid 1000,
+    # and removes access for every other uid. This replaced a blanket
+    # `chmod -R 777`.
+    #
+    # WHY THIS SHAPE, and what breaks if you simplify it: AGENTS.md item 6.
+    # Read that before editing this command or before dropping the `user:` key
+    # from the mchprs service -- the two are one mechanism, not two choices.
+    #
+    # Four details that are easy to get wrong right here:
+    #
+    # `o=` removes access for other UIDS. It is NOT a promise that nothing in
+    # the volume is world-readable: entrypoints `cp -a` image files back in
+    # afterwards and restore their modes. AGENTS.md item 6 has the numbers.
+    #
+    # `g=rwX` is kept on purpose even though uniform ownership means nothing
+    # needs it today. It is the escape hatch for a service that later has to
+    # run under a different uid but can join gid 1000. Tighten to `g=` only
+    # once that is ruled out.
+    #
+    # capital X sets execute on directories, and on files that already had it,
+    # rather than marking every file +x -- which is why this is not plain
+    # `u=rw,g=rw`, since directories still need traversal. Modes in the tree
+    # are mixed as a result: most jars land 660, the ones that shipped
+    # executable stay 770. Counts are deliberately not quoted here; they move
+    # with every mod bump.
+    #
+    # Self-healing, which is the strongest property this has: it runs on every
+    # `up`, ahead of every server via
+    # `volume_init: condition: service_completed_successfully`, so a root-owned
+    # file that drifts in is chowned back rather than accumulating. It does not
+    # merely prevent drift, it repairs it. Measured ~2150 inodes in 0.31s, so
+    # the recursive pass costs nothing worth optimising. The `&&` chain also
+    # means a failed chown aborts before the chmod and blocks every dependent,
+    # which is right for a permissions migration: a half-migrated tree should
+    # not boot servers.
+    #
+    # Migration hazard, hit once: a service still running as root can flush
+    # state to disk AFTER this container has chowned the tree. The symptom is
+    # not a crash, which is what makes it worth writing down -- mchprs panicked
+    # its plot thread with PermissionDenied (plot/mod.rs:1192) and kept serving,
+    # silently losing every plot save. Detect with:
+    #   docker run --rm -v irc-minecraft_managed-files:/m alpine find /m ! -user 1000
+    # Heal by stopping the offending service and recreating this one.
     command: >
       sh -c "mkdir -p /mnt/data/velocity /mnt/data/lobby /mnt/data/survival
       /mnt/data/onboarding /mnt/data/mchprs /mnt/data/project-0
       /mnt/data/project-1 && 
-         chmod -R 777 /mnt/data"
+         chown -R 1000:1000 /mnt/data &&
+         chmod -R u=rwX,g=rwX,o= /mnt/data"
 
-  # Daily backup service that creates compressed archives of all managed volumes and uploads them to S3-compatible storage
+  # Backup service: compressed archives of the volumes that hold durable state,
+  # uploaded to S3-compatible storage.
+  #
+  # OPT-IN, and deliberately so. With no backup.config and no storage backend this
+  # service is NOT inert: offen/docker-volume-backup defaults to @daily and would
+  # schedule a run with nowhere to write, while the stop-during-backup labels below
+  # let it stop every server. `profiles` keeps it out of a bare `up -d` until a
+  # backend is actually configured. Start it with:
+  #   docker compose --profile backup up -d
   backup:
+    profiles: [backup]
     container_name: backup
-    image: offen/docker-volume-backup:latest
+    image: offen/docker-volume-backup:v2
     restart: unless-stopped
     env_file:
-      - backup.config
+      - path: backup.config
+        required: false
     volumes:
       - type: volume
         source: managed-files
@@ -37,34 +90,20 @@ services:
         target: /backup/project-1
         volume:
           subpath: project-1
+      # mchprs holds player-built redstone: world/plots.db, world/plots,
+      # world/players and schems. That is durable state and exists only here --
+      # not in git and not in any image. See AGENTS.md item 5.
+      - type: volume
+        source: managed-files
+        target: /backup/mchprs
+        volume:
+          subpath: mchprs
       - /var/run/docker.sock:/var/run/docker.sock:ro # Docker socket needed to stop/start containers during backup
     networks:
       - minecraft-network
     depends_on:
       volume_init:
         condition: service_completed_successfully
-
-  # Caddy reverse proxy for routing HTTPS traffic to the luckperms service
-  caddy:
-    image: caddy:2-alpine
-    container_name: caddy
-    restart: unless-stopped
-    ports:
-      - "80:80"
-      - "443:443"
-      - "443:443/udp"
-    environment:
-      - MINECRAFT_HOSTNAME=${MINECRAFT_HOSTNAME:-localhost}
-    networks:
-      - frontend-network
-    volumes:
-      - ./src/caddy/:/etc/caddy
-      - caddy-data:/data
-    depends_on:
-      luckperms-standalone:
-        condition: service_healthy
-      sftpgo:
-        condition: service_healthy
 
   # MariaDB database for luckperms player permissions
   luckperms-db:
@@ -86,42 +125,41 @@ services:
     networks:
       - minecraft-network
 
-  # Standlone luckperms instance with rest api
+  # Standalone luckperms instance with rest api
   luckperms-standalone:
     build:
       context: ./src/luckperms-standalone
+    healthcheck:
+      # The base image's inherited check greps for '"up":true', but this version
+      # reports {"healthy":true,...}. The inherited check can NEVER pass, so this
+      # must be overridden rather than removed. Matching the body rather than just
+      # the status code also proves storage connectivity, not merely liveness.
+      test:
+        [
+          "CMD-SHELL",
+          'wget -q -O - http://localhost:3001/health | grep -q ''"healthy":true''',
+        ]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
     container_name: luckperms-standalone
     restart: unless-stopped
     environment:
       # configure the LuckPerms standalone "plugin"
-      # https://luckperms.net/wiki/Configuration#environment-variables
       - LUCKPERMS_STORAGE_METHOD=mariadb
       - LUCKPERMS_DATA_ADDRESS=luckperms-db:3306
       - LUCKPERMS_DATA_DATABASE=${LUCKPERMS_DB:-luckperms}
-      - LUCKPERMS_DATA_USERNAME=${LUCKPERMS_DB_USER:-user_luckperms}
-      - LUCKPERMS_DATA_PASSWORD=${LUCKPERMS_DB_PASSWORD:-password_luckperms}
+      - LUCKPERMS_DATA_USERNAME=${LUCKPERMS_DB_USER:-luckperms_user}
+      - LUCKPERMS_DATA_PASSWORD=${LUCKPERMS_DB_PASSWORD:-luckperms_password}
 
       # configure the LuckPerms messaging service
       - LUCKPERMS_MESSAGING_SERVICE=sql
 
       # configure the REST API
-      # https://github.com/LuckPerms/rest-api#configuration
       - LUCKPERMS_REST_HTTP_PORT=8080
       - LUCKPERMS_REST_AUTH=true
-      - LUCKPERMS_REST_AUTH_KEYS=${LUCKPERMS_SECRET:-luckpermssecret}
-    healthcheck:
-      test:
-        [
-          "CMD",
-          "wget",
-          "--quiet",
-          "--tries=1",
-          "--spider",
-          "http://localhost:3001/healthz",
-        ]
-      interval: 30s
-      timeout: 10s
-      retries: 3
+      - LUCKPERMS_REST_AUTH_KEYS=${LUCKPERMS_SECRET:?LUCKPERMS_SECRET must be set in .env}
     networks:
       - minecraft-network
       - frontend-network
@@ -129,53 +167,166 @@ services:
       luckperms-db:
         condition: service_healthy
 
-  # SFTP/HTTP server for file transfers
-  sftpgo:
-    image: drakkan/sftpgo:v2.6-alpine
-    container_name: sftpgo
-    restart: unless-stopped
-    ports:
-      - "2022:2022" # SSH / SFTP
+  # One-shot: applies src/luckperms-init/permissions.yml through the REST API.
+  # Runs on every `up`; idempotent, and reports changed=0 when already correct.
+  #
+  # Nothing depends_on this service, deliberately. Gating the game servers on
+  # service_completed_successfully would turn a seeding failure into a total
+  # outage. The trade is that `docker compose up -d` reports success even when
+  # the seeder exits 1, so check its exit code separately rather than reading
+  # a green compose run as proof the model applied.
+  luckperms-init:
+    build:
+      context: ./src/luckperms-init
+    container_name: luckperms-init
+    restart: "no"
     environment:
-      # URL of your custom backend API endpoint
-      - SFTPGO_AUTH_SERVICE__EXTERNAL_AUTH_HOOK=${SFTPGO_AUTH_HOOK:-http://localhost:3000/api/sftpgo-auth}
-
-      # Optional: Send a secret key in the HTTP header to secure the hook endpoint
-      - SFTPGO_AUTH_SERVICE__EXTERNAL_AUTH_HEADER_KEY=X-SFTPGo-Hook-Secret
-      - SFTPGO_AUTH_SERVICE__EXTERNAL_AUTH_HEADER_VALUE=${SFTPGO_AUTH_SECRET:-sftpgo-secret}
-
-      # Define fallback scope (0 = fallback enabled, 1 = external auth only)
-      - SFTPGO_AUTH_SERVICE__EXTERNAL_AUTH_SCOPE=0
-
-      # Set non-root HTTP access
-      - SFTPGO_HTTPD__WEB_ROOT=/files
-
+      - LUCKPERMS_API_URL=http://luckperms-standalone:8080
+      - LUCKPERMS_SECRET=${LUCKPERMS_SECRET:?LUCKPERMS_SECRET must be set in .env}
+      - PERMISSIONS_FILE=/permissions.yml
     volumes:
-      - sftpgo-data:/var/lib/sftpgo
-      - managed-files:/srv/sftpgo/data
-    healthcheck:
-      test: ["CMD", "sftpgo", "ping"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
+      - ./src/luckperms-init/permissions.yml:/permissions.yml:ro
+    networks:
+      - frontend-network
+    depends_on:
+      luckperms-standalone:
+        condition: service_healthy
+
+  # WebDAV interface over the shared server-data volume.
+  # Single service account by design -- see src/webdav/config.yml.
+  webdav:
+    image: ghcr.io/hacdias/webdav:v5.16.0
+    container_name: webdav
+    restart: unless-stopped
+    command: ["-c", "/config.yml"]
+    # Both Minecraft base images run as uid 1000. Matching it means files
+    # created through WebDAV stay rewritable by the servers, and vice versa.
+    # The image is FROM scratch and binds an unprivileged port, so it needs
+    # no root. Directory traversal comes from ownership, not from a mode:
+    # volume_init hands the whole tree to uid 1000, so matching that uid is
+    # what grants access. AGENTS.md item 6 has the mechanism.
+    user: "1000:1000"
+    environment:
+      - WEBDAV_USERNAME=${WEBDAV_USERNAME:?WEBDAV_USERNAME must be set in .env}
+      - WEBDAV_PASSWORD=${WEBDAV_PASSWORD:?WEBDAV_PASSWORD must be set in .env}
+    volumes:
+      - ./src/webdav/config.yml:/config.yml:ro
+      - type: volume
+        source: managed-files
+        target: /data
     networks:
       - frontend-network
     depends_on:
       volume_init:
         condition: service_completed_successfully
 
+  # Read-only Docker API for ops: GET on /containers/** and nothing else.
+  # POST is off (the image's default), so this cannot start, stop, exec into or
+  # create anything -- which is the point of putting it between ops and the
+  # socket. ops is the only other member of ops-network, and that network is
+  # internal, so nothing else can reach it. AGENTS.md item 8.
+  docker-proxy:
+    image: tecnativa/docker-socket-proxy:v0.4.2
+    container_name: docker-proxy
+    restart: unless-stopped
+    environment:
+      - CONTAINERS=1
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - ops-network
+
+  # /ops: service list, log streams and console commands for the remote admin
+  # panel. Contract in docs/api.md. Logs and running state come from
+  # docker-proxy; consoles go to each game server's mc-server-runner websocket
+  # on minecraft-network, never through Docker.
+  ops:
+    build:
+      context: ./src/ops
+    container_name: ops
+    restart: unless-stopped
+    environment:
+      - OPS_TOKEN=${OPS_TOKEN:?OPS_TOKEN must be set in .env}
+      - CONSOLE_WEBSOCKET_PASSWORD=${CONSOLE_WEBSOCKET_PASSWORD:?CONSOLE_WEBSOCKET_PASSWORD must be set in .env}
+      - DOCKER_URL=http://docker-proxy:2375
+      - COMPOSE_PROJECT=irc-minecraft
+    volumes:
+      - ./src/ops/allowlist.json:/allowlist.json:ro
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    networks:
+      - frontend-network
+      - minecraft-network
+      - ops-network
+    depends_on:
+      - docker-proxy
+
+  # Internal path router between the tunnel and the admin services.
+  caddy:
+    image: caddy:2.11.4-alpine
+    container_name: caddy
+    restart: unless-stopped
+    volumes:
+      - ./src/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+    networks:
+      - frontend-network
+    depends_on:
+      # webdav has no healthcheck by design (FROM scratch: no shell, no HTTP
+      # client), so it can only be waited on for start.
+      webdav:
+        condition: service_started
+      luckperms-standalone:
+        condition: service_healthy
+      ops:
+        condition: service_healthy
+
+  # Cloudflare tunnel. Token auth means the tunnel is REMOTELY managed: a local
+  # config.yml with ingress rules would be silently ignored. That is fine here
+  # because Caddy does all routing, so the dashboard needs exactly one public
+  # hostname: mc-admin.illiniredstone.org -> http://caddy:80
+  cloudflared:
+    # Pinned like caddy and webdav: this terminates the public entrypoint.
+    image: cloudflare/cloudflared:2026.10.5
+    container_name: cloudflared
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    environment:
+      - TUNNEL_TOKEN=${CLOUDFLARE_TUNNEL_TOKEN:?CLOUDFLARE_TUNNEL_TOKEN must be set in .env}
+    networks:
+      - frontend-network
+    depends_on:
+      - caddy
+
   # Proxy for Minecraft servers
   velocity:
     build:
       context: ./src/velocity
-      args:
-        - VELOCITY_SECRET=${VELOCITY_SECRET:-velocitysecret}
     container_name: velocity
+    restart: unless-stopped
     ports:
-      - "${VELOCITY_PORT:-25565}:25565"
+      - 25565:25565
     environment:
       - JAVA_OPTS=${JAVA_OPTS:--Xmx2G -Xms1G}
       - VELOCITY_SECRET=${VELOCITY_SECRET:-velocitysecret}
+      # Console for ops, over mc-server-runner's websocket on :80 -- never
+      # published. The origin is the fixed one ops sends; see src/ops/ops.py.
+      - WEBSOCKET_CONSOLE=true
+      - WEBSOCKET_PASSWORD=${CONSOLE_WEBSOCKET_PASSWORD:?CONSOLE_WEBSOCKET_PASSWORD must be set in .env}
+      - WEBSOCKET_ALLOWED_ORIGINS=http://ops
+
+      # Luckperms database configuration
+      - LUCKPERMS_STORAGE_METHOD=mariadb
+      - LUCKPERMS_DATA_ADDRESS=luckperms-db:3306
+      - LUCKPERMS_DATA_DATABASE=${LUCKPERMS_DB:-luckperms}
+      - LUCKPERMS_DATA_USERNAME=${LUCKPERMS_DB_USER:-luckperms_user}
+      - LUCKPERMS_DATA_PASSWORD=${LUCKPERMS_DB_PASSWORD:-luckperms_password}
+
+      # Luckperms messaging service configuration
+      - LUCKPERMS_MESSAGING_SERVICE=sql
     labels:
       - docker-volume-backup.stop-during-backup=true
     volumes:
@@ -207,13 +358,18 @@ services:
     environment:
       - JAVA_OPTS=${JAVA_OPTS:--Xmx2G -Xms1G}
       - VELOCITY_SECRET=${VELOCITY_SECRET:-velocitysecret}
+      # Console for ops, over mc-server-runner's websocket on :80 -- never
+      # published. The origin is the fixed one ops sends; see src/ops/ops.py.
+      - WEBSOCKET_CONSOLE=true
+      - WEBSOCKET_PASSWORD=${CONSOLE_WEBSOCKET_PASSWORD:?CONSOLE_WEBSOCKET_PASSWORD must be set in .env}
+      - WEBSOCKET_ALLOWED_ORIGINS=http://ops
 
       # Luckperms database configuration
       - LUCKPERMS_STORAGE_METHOD=mariadb
       - LUCKPERMS_DATA_ADDRESS=luckperms-db:3306
       - LUCKPERMS_DATA_DATABASE=${LUCKPERMS_DB:-luckperms}
-      - LUCKPERMS_DATA_USERNAME=${LUCKPERMS_DB_USER:-user_luckperms}
-      - LUCKPERMS_DATA_PASSWORD=${LUCKPERMS_DB_PASSWORD:-password_luckperms}
+      - LUCKPERMS_DATA_USERNAME=${LUCKPERMS_DB_USER:-luckperms_user}
+      - LUCKPERMS_DATA_PASSWORD=${LUCKPERMS_DB_PASSWORD:-luckperms_password}
 
       # Luckperms messaging service configuration
       - LUCKPERMS_MESSAGING_SERVICE=sql
@@ -221,8 +377,6 @@ services:
       - docker-volume-backup.stop-during-backup=true
     networks:
       - minecraft-network
-    stdin_open: true
-    tty: true
     restart: unless-stopped
     depends_on:
       velocity:
@@ -245,13 +399,18 @@ services:
     environment:
       - JAVA_OPTS=${JAVA_OPTS:--Xmx2G -Xms1G}
       - VELOCITY_SECRET=${VELOCITY_SECRET:-velocitysecret}
+      # Console for ops, over mc-server-runner's websocket on :80 -- never
+      # published. The origin is the fixed one ops sends; see src/ops/ops.py.
+      - WEBSOCKET_CONSOLE=true
+      - WEBSOCKET_PASSWORD=${CONSOLE_WEBSOCKET_PASSWORD:?CONSOLE_WEBSOCKET_PASSWORD must be set in .env}
+      - WEBSOCKET_ALLOWED_ORIGINS=http://ops
 
       # Luckperms database configuration
       - LUCKPERMS_STORAGE_METHOD=mariadb
       - LUCKPERMS_DATA_ADDRESS=luckperms-db:3306
       - LUCKPERMS_DATA_DATABASE=${LUCKPERMS_DB:-luckperms}
-      - LUCKPERMS_DATA_USERNAME=${LUCKPERMS_DB_USER:-user_luckperms}
-      - LUCKPERMS_DATA_PASSWORD=${LUCKPERMS_DB_PASSWORD:-password_luckperms}
+      - LUCKPERMS_DATA_USERNAME=${LUCKPERMS_DB_USER:-luckperms_user}
+      - LUCKPERMS_DATA_PASSWORD=${LUCKPERMS_DB_PASSWORD:-luckperms_password}
 
       # Luckperms messaging service configuration
       - LUCKPERMS_MESSAGING_SERVICE=sql
@@ -259,8 +418,6 @@ services:
       - docker-volume-backup.stop-during-backup=true
     networks:
       - minecraft-network
-    stdin_open: true
-    tty: true
     restart: unless-stopped
     depends_on:
       velocity:
@@ -283,13 +440,18 @@ services:
     environment:
       - JAVA_OPTS=${JAVA_OPTS:--Xmx2G -Xms1G}
       - VELOCITY_SECRET=${VELOCITY_SECRET:-velocitysecret}
+      # Console for ops, over mc-server-runner's websocket on :80 -- never
+      # published. The origin is the fixed one ops sends; see src/ops/ops.py.
+      - WEBSOCKET_CONSOLE=true
+      - WEBSOCKET_PASSWORD=${CONSOLE_WEBSOCKET_PASSWORD:?CONSOLE_WEBSOCKET_PASSWORD must be set in .env}
+      - WEBSOCKET_ALLOWED_ORIGINS=http://ops
 
       # Luckperms database configuration
       - LUCKPERMS_STORAGE_METHOD=mariadb
       - LUCKPERMS_DATA_ADDRESS=luckperms-db:3306
       - LUCKPERMS_DATA_DATABASE=${LUCKPERMS_DB:-luckperms}
-      - LUCKPERMS_DATA_USERNAME=${LUCKPERMS_DB_USER:-user_luckperms}
-      - LUCKPERMS_DATA_PASSWORD=${LUCKPERMS_DB_PASSWORD:-password_luckperms}
+      - LUCKPERMS_DATA_USERNAME=${LUCKPERMS_DB_USER:-luckperms_user}
+      - LUCKPERMS_DATA_PASSWORD=${LUCKPERMS_DB_PASSWORD:-luckperms_password}
 
       # Luckperms messaging service configuration
       - LUCKPERMS_MESSAGING_SERVICE=sql
@@ -297,8 +459,6 @@ services:
       - docker-volume-backup.stop-during-backup=true
     networks:
       - minecraft-network
-    stdin_open: true
-    tty: true
     restart: unless-stopped
     depends_on:
       velocity:
@@ -312,6 +472,10 @@ services:
     build:
       context: ./src/mchprs
     container_name: mchprs-server
+    # LOAD-BEARING -- see AGENTS.md item 6 before removing. This image runs as
+    # root (alpine base, no USER), so without this key it writes /data as uid 0
+    # and WebDAV, which runs as 1000, can no longer edit any mchprs file.
+    user: "1000:1000"
     volumes:
       - type: volume
         source: managed-files
@@ -325,16 +489,12 @@ services:
       # Luckperms database configuration
       - LUCKPERMS_DATA_ADDRESS=luckperms-db
       - LUCKPERMS_DATA_DATABASE=${LUCKPERMS_DB:-luckperms}
-      - LUCKPERMS_DATA_USERNAME=${LUCKPERMS_DB_USER:-user_luckperms}
-      - LUCKPERMS_DATA_PASSWORD=${LUCKPERMS_DB_PASSWORD:-password_luckperms}
-
-      # ! MCHPRS does not support a redis messenger. Cry about it ig
+      - LUCKPERMS_DATA_USERNAME=${LUCKPERMS_DB_USER:-luckperms_user}
+      - LUCKPERMS_DATA_PASSWORD=${LUCKPERMS_DB_PASSWORD:-luckperms_password}
     labels:
       - docker-volume-backup.stop-during-backup=true
     networks:
       - minecraft-network
-    stdin_open: true
-    tty: true
     restart: unless-stopped
     depends_on:
       velocity:
@@ -359,13 +519,18 @@ services:
     environment:
       - JAVA_OPTS=${JAVA_OPTS:--Xmx2G -Xms1G}
       - VELOCITY_SECRET=${VELOCITY_SECRET:-velocitysecret}
+      # Console for ops, over mc-server-runner's websocket on :80 -- never
+      # published. The origin is the fixed one ops sends; see src/ops/ops.py.
+      - WEBSOCKET_CONSOLE=true
+      - WEBSOCKET_PASSWORD=${CONSOLE_WEBSOCKET_PASSWORD:?CONSOLE_WEBSOCKET_PASSWORD must be set in .env}
+      - WEBSOCKET_ALLOWED_ORIGINS=http://ops
 
       # Luckperms database configuration
       - LUCKPERMS_STORAGE_METHOD=mariadb
       - LUCKPERMS_DATA_ADDRESS=luckperms-db:3306
       - LUCKPERMS_DATA_DATABASE=${LUCKPERMS_DB:-luckperms}
-      - LUCKPERMS_DATA_USERNAME=${LUCKPERMS_DB_USER:-user_luckperms}
-      - LUCKPERMS_DATA_PASSWORD=${LUCKPERMS_DB_PASSWORD:-password_luckperms}
+      - LUCKPERMS_DATA_USERNAME=${LUCKPERMS_DB_USER:-luckperms_user}
+      - LUCKPERMS_DATA_PASSWORD=${LUCKPERMS_DB_PASSWORD:-luckperms_password}
 
       # Luckperms messaging service configuration
       - LUCKPERMS_MESSAGING_SERVICE=sql
@@ -373,8 +538,6 @@ services:
       - docker-volume-backup.stop-during-backup=true
     networks:
       - minecraft-network
-    stdin_open: true
-    tty: true
     restart: unless-stopped
     depends_on:
       velocity:
@@ -397,13 +560,18 @@ services:
     environment:
       - JAVA_OPTS=${JAVA_OPTS:--Xmx2G -Xms1G}
       - VELOCITY_SECRET=${VELOCITY_SECRET:-velocitysecret}
+      # Console for ops, over mc-server-runner's websocket on :80 -- never
+      # published. The origin is the fixed one ops sends; see src/ops/ops.py.
+      - WEBSOCKET_CONSOLE=true
+      - WEBSOCKET_PASSWORD=${CONSOLE_WEBSOCKET_PASSWORD:?CONSOLE_WEBSOCKET_PASSWORD must be set in .env}
+      - WEBSOCKET_ALLOWED_ORIGINS=http://ops
 
       # Luckperms database configuration
       - LUCKPERMS_STORAGE_METHOD=mariadb
       - LUCKPERMS_DATA_ADDRESS=luckperms-db:3306
       - LUCKPERMS_DATA_DATABASE=${LUCKPERMS_DB:-luckperms}
-      - LUCKPERMS_DATA_USERNAME=${LUCKPERMS_DB_USER:-user_luckperms}
-      - LUCKPERMS_DATA_PASSWORD=${LUCKPERMS_DB_PASSWORD:-password_luckperms}
+      - LUCKPERMS_DATA_USERNAME=${LUCKPERMS_DB_USER:-luckperms_user}
+      - LUCKPERMS_DATA_PASSWORD=${LUCKPERMS_DB_PASSWORD:-luckperms_password}
 
       # Luckperms messaging service configuration
       - LUCKPERMS_MESSAGING_SERVICE=sql
@@ -411,8 +579,6 @@ services:
       - docker-volume-backup.stop-during-backup=true
     networks:
       - minecraft-network
-    stdin_open: true
-    tty: true
     restart: unless-stopped
     depends_on:
       velocity:
@@ -424,28 +590,21 @@ services:
 
 # Persistent volumes for data storage
 volumes:
-  # All volumes that need to be managed by the file browser should be subdirectories of this "managed-files" volume.
-  # This allows us to easily backup/restore all files through the file browser and ensures proper permissions are set by the volume_init service.
   managed-files:
     driver: local
-
-  caddy-data:
-    driver: local
-
-  sftpgo-data:
-    driver: local
-
   luckperms-db-data:
     driver: local
 
 # Custom network for service communication
 networks:
-  # ! In this setup, the backend and filebrowser services act as a gateway between the two networks
-  # Minecraft servers and related services that need to communicate with one another
   minecraft-network:
     driver: bridge
     name: irc-minecraft-network
-  # Caddy + http services that communicate directly with users
   frontend-network:
     driver: bridge
     name: irc-frontend-network
+  # ops <-> docker-proxy only. Internal: no route out, and nothing else joins.
+  ops-network:
+    driver: bridge
+    internal: true
+    name: irc-ops-network

@@ -2,12 +2,9 @@
 backup.config
 backup.credentials.json
 
-# Wireguard configuration
-wg0.conf
-
 # Docker volumes and data
 volumes/
-data/
+/data/
 *.log
 
 # Environment files
@@ -43,3 +40,4 @@ temp/
 # Added by code-review-graph
 .code-review-graph/
 .worktrees/
+__pycache__/
