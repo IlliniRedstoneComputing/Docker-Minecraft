@@ -34,6 +34,57 @@ instance. Consequences worth designing around:
 - **Cloudflare's request timeouts and body-size limits apply.** Large world uploads over
   WebDAV should be chunked rather than sent as one enormous `PUT`.
 - **There is no separate staging hostname.** Treat writes as production.
+- **Every request needs the Cloudflare Access service token.** See
+  [Cloudflare Access](#cloudflare-access) below.
+
+### Cloudflare Access
+
+The whole `mc-admin.illiniredstone.org` hostname sits behind a Cloudflare Access
+application that admits **only** clients presenting the admin panel's Access service
+token. It is a layer in front of the per-surface credentials, not a replacement for them:
+a request that gets past Access still needs the WebDAV, LuckPerms or `/ops` secret.
+
+Send both headers on **every** request, to every surface:
+
+```http
+CF-Access-Client-Id: <client id>
+CF-Access-Client-Secret: <client secret>
+```
+
+A request without a valid token never reaches the origin. Cloudflare answers it itself,
+with a redirect to the Access login page. An HTTP client that follows redirects will
+therefore see a login page with status 200 rather than an error. Do not follow redirects
+from mc-admin: treat any 3xx as "the token is missing, wrong or expired" (or, for an
+unrouted path, Caddy's catch-all redirect).
+
+There is no origin-side check of Access's `Cf-Access-Jwt-Assertion` header. The tunnel is
+the hostname's only ingress and Caddy publishes no port, so nothing can reach Caddy
+without passing Access first.
+
+**Setup** (one time, in the Cloudflare Zero Trust dashboard; menu names move between
+dashboard versions, so the steps name the objects rather than the clicks):
+
+1. **Create a service token** for the panel, under Access service credentials. Name it
+   after its holder (e.g. `docker-admin panel`) and pick a duration. Copy the **Client ID**
+   and **Client Secret** at once: the secret is shown only on creation. They go into the
+   panel's `CF_ACCESS_CLIENT_ID` and `CF_ACCESS_CLIENT_SECRET`, never into this repo.
+2. **Create a self-hosted Access application** for `mc-admin.illiniredstone.org`, with no
+   path, so it covers `/files`, `/luckperms`, `/ops` and anything added later.
+3. **Give it exactly one policy:** action **Service Auth**, include rule **Service Token**
+   = the token from step 1. Add no Allow policy for people: nobody, maintainers included,
+   reaches mc-admin through a browser.
+4. **Turn on the expiring-token notification** for Access service tokens, so expiry is a
+   warning rather than an outage.
+
+**Rotation**, with no downtime: create a second token, add it to the policy's include
+rule alongside the first, switch the panel to it, confirm the panel works, then remove the
+old token from the policy and revoke it.
+
+**Verification:** from outside, `curl -s -o /dev/null -w '%{http_code}'
+https://mc-admin.illiniredstone.org/luckperms/health` must answer a redirect (3xx), and
+the same request with the two headers must answer `200`. **Not yet measured**: the Access
+application does not exist at the time of writing. Record the date and the two status
+codes here once it is set up.
 
 ### Credentials
 

@@ -89,6 +89,12 @@ so it is reached directly via a plain DNS record.
    `config.yml` with ingress rules would be silently ignored. That is fine here, because
    Caddy handles all routing, so the dashboard needs only the single hostname above.
 
+   Then put the hostname behind **Cloudflare Access**, so that only the admin panel's
+   service token gets through: one self-hosted application for
+   `mc-admin.illiniredstone.org` with a single Service Auth policy. The full steps,
+   including token rotation, are under
+   [Cloudflare Access](docs/api.md#cloudflare-access) in the API docs.
+
 4. **Start it:**
 
    ```bash
